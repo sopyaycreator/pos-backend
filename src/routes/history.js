@@ -17,18 +17,56 @@ router.get('/', async (req, res) => {
 });
 
 // POST insert history manually
+// POST insert history manually
 router.post('/', async (req, res) => {
   try {
     const pool = getMainPool();
-    const { itemName, barcode, action, qty } = req.body;
+
+    const {
+      clientId,
+      itemName,
+      barcode,
+      action,
+      qty,
+      createdAt,
+    } = req.body;
+
     if (!itemName || !barcode || !action) {
-      return res.status(400).json({ success: false, error: 'itemName, barcode, action required.' });
+      return res.status(400).json({
+        success: false,
+        error: 'itemName, barcode, action required.',
+      });
     }
+
+    const finalCreatedAt = createdAt || new Date().toISOString();
+
     await pool.execute(
-      'INSERT INTO item_history (branch_id, itemName, barcode, action, qty, createdAt) VALUES (?,?,?,?,?,?)',
-      [req.params.branchId, itemName, barcode, action, qty || 0, new Date().toISOString()]
+      `
+      INSERT INTO item_history
+        (branch_id, clientId, itemName, barcode, action, qty, createdAt)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE
+        itemName = VALUES(itemName),
+        barcode = VALUES(barcode),
+        action = VALUES(action),
+        qty = VALUES(qty),
+        createdAt = VALUES(createdAt)
+      `,
+      [
+        req.params.branchId,
+        clientId || null,
+        itemName,
+        barcode,
+        action,
+        qty || 0,
+        finalCreatedAt,
+      ]
     );
-    res.json({ success: true, message: 'History inserted.' });
+
+    res.json({
+      success: true,
+      message: 'History inserted.',
+    });
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
   }

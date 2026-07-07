@@ -61,26 +61,29 @@ async function initMainDb() {
   `);
 
   await pool.execute(`
-    CREATE TABLE IF NOT EXISTS sales (
-      id        INT AUTO_INCREMENT PRIMARY KEY,
-      branch_id VARCHAR(50) NOT NULL,
-      type      VARCHAR(255),
-      price     DOUBLE,
-      saleDate  VARCHAR(50)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-  `);
-
-  await pool.execute(`
-    CREATE TABLE IF NOT EXISTS item_history (
-      id        INT AUTO_INCREMENT PRIMARY KEY,
-      branch_id VARCHAR(50) NOT NULL,
-      itemName  VARCHAR(255),
-      barcode   VARCHAR(100),
-      action    VARCHAR(100),
-      qty       INT,
-      createdAt VARCHAR(50)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-  `);
+  CREATE TABLE IF NOT EXISTS sales (
+    id        INT AUTO_INCREMENT PRIMARY KEY,
+    branch_id VARCHAR(50) NOT NULL,
+    clientId  VARCHAR(100) NULL,
+    type      VARCHAR(255),
+    price     DOUBLE,
+    saleDate  VARCHAR(50),
+    UNIQUE KEY uq_sales_clientId (clientId)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+`);
+await pool.execute(`
+  CREATE TABLE IF NOT EXISTS item_history (
+    id        INT AUTO_INCREMENT PRIMARY KEY,
+    branch_id VARCHAR(50) NOT NULL,
+    clientId  VARCHAR(100) NULL,
+    itemName  VARCHAR(255),
+    barcode   VARCHAR(100),
+    action    VARCHAR(100),
+    qty       INT,
+    createdAt VARCHAR(50),
+    UNIQUE KEY uq_history_clientId (clientId)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+`);
 
   await pool.execute(`
     CREATE TABLE IF NOT EXISTS sync_log (
