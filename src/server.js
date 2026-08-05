@@ -64,8 +64,13 @@ app.use((err, req, res, next) => {
   res.status(500).json({ success: false, error: 'Internal server error' });
 });
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`POS Backend (MySQL) running on port ${PORT}`);
 });
+
+// Now Node knows what 'server' is and can set the timeouts
+server.timeout = 180000; 
+server.keepAliveTimeout = 180000; 
+server.headersTimeout = 181000;
 
 module.exports = app;

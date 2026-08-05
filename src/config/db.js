@@ -65,7 +65,7 @@ async function initMainDb() {
     id        INT AUTO_INCREMENT PRIMARY KEY,
     branch_id VARCHAR(50) NOT NULL,
     clientId  VARCHAR(100) NULL,
-    type      VARCHAR(255),
+    type      LONGTEXT,
     price     DOUBLE,
     saleDate  VARCHAR(50),
     UNIQUE KEY uq_sales_clientId (clientId)

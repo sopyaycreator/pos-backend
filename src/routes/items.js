@@ -1,8 +1,48 @@
 const express = require('express');
 const router = express.Router({ mergeParams: true });
-const { getMainPool } = require('../config/db'); // ⬅ Changed to getMainPool
+const { getMainPool } = require('../config/db');
 
-// GET all items (Filtered by branchId)
+const { randomUUID } = require('crypto');
+
+/**
+ * Records a stock movement and applies it as an addition.
+ * Every quantity change on the server goes through here.
+ */
+async function recordMovement(conn, {
+  branchId, deviceId = 'server', clientId = null,
+  barcode, itemName, action, delta,
+}) {
+  if (!delta) return false;
+
+  await conn.execute(
+    `INSERT IGNORE INTO item_history
+       (branch_id, deviceId, clientId, itemName, barcode, action, qty, delta, createdAt)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      branchId,
+      deviceId,
+      clientId || `srv-${randomUUID()}`,
+      itemName,
+      barcode,
+      action,
+      Math.abs(delta),
+      delta,
+      new Date().toISOString(),
+    ]
+  );
+
+  const [upd] = await conn.execute(
+    `UPDATE items SET quantity = quantity + ?
+      WHERE branch_id = ? AND barcode = ? AND trackStock = 1`,
+    [delta, branchId, barcode]
+  );
+
+  return upd.affectedRows > 0;
+}
+
+// ---------------------------------------------------------------------
+// GET all items
+// ---------------------------------------------------------------------
 router.get('/', async (req, res) => {
   try {
     const pool = getMainPool();
@@ -16,12 +56,14 @@ router.get('/', async (req, res) => {
   }
 });
 
-// GET item by barcode (Filtered by branchId)
+// ---------------------------------------------------------------------
+// GET item by barcode
+// ---------------------------------------------------------------------
 router.get('/:barcode', async (req, res) => {
   try {
     const pool = getMainPool();
     const [rows] = await pool.execute(
-      'SELECT * FROM items WHERE branch_id = ? AND barcode = ?', 
+      'SELECT * FROM items WHERE branch_id = ? AND barcode = ?',
       [req.params.branchId, req.params.barcode]
     );
     if (!rows.length) return res.status(404).json({ success: false, error: 'Item not found' });
@@ -31,53 +73,75 @@ router.get('/:barcode', async (req, res) => {
   }
 });
 
-// POST insert or update item
+// ---------------------------------------------------------------------
+// POST — create item, or add stock to an existing one
+//   `quantity` here means "the amount being ADDED", not the new total.
+// ---------------------------------------------------------------------
 router.post('/', async (req, res) => {
   const { branchId } = req.params;
   const pool = getMainPool();
   const conn = await pool.getConnection();
+
   try {
-    const { barcode, name, quantity = 0, priceUnit = 0, trackStock = 1, saleEffect = 1 } = req.body;
+    const {
+      barcode, name, quantity = 0, priceUnit = 0,
+      trackStock = 1, saleEffect = 1, clientId = null,
+    } = req.body;
+
     if (!barcode?.trim() || !name?.trim()) {
       return res.status(400).json({ success: false, error: 'Barcode and name are required.' });
     }
+
+    const cleanBarcode = barcode.trim();
+    const cleanName = name.trim();
+    const addQty = parseInt(quantity) || 0;
+
     await conn.beginTransaction();
+
     const [existing] = await conn.execute(
-      'SELECT * FROM items WHERE branch_id = ? AND barcode = ?', 
-      [branchId, barcode.trim()]
+      'SELECT id FROM items WHERE branch_id = ? AND barcode = ?',
+      [branchId, cleanBarcode]
     );
-    const now = new Date().toISOString();
-    let action, historyQty;
-    
-    if (existing.length > 0) {
-      const currentQty = existing[0].quantity || 0;
-      const updatedQty = trackStock == 1 ? currentQty + (parseInt(quantity) || 0) : 0;
+
+    const isNew = existing.length === 0;
+
+    if (isNew) {
+      // Created empty. Stock arrives via the movement below, so there is
+      // exactly one place that stock can come from.
       await conn.execute(
-        'UPDATE items SET name=?, quantity=?, priceUnit=?, trackStock=?, saleEffect=? WHERE branch_id=? AND barcode=?',
-        [name.trim(), updatedQty, priceUnit, trackStock, saleEffect, branchId, barcode.trim()]
+        `INSERT INTO items
+           (branch_id, barcode, name, quantity, priceUnit, trackStock, saleEffect, isDeleted)
+         VALUES (?, ?, ?, 0, ?, ?, ?, 0)`,
+        [branchId, cleanBarcode, cleanName, priceUnit, trackStock, saleEffect]
       );
-      action = 'Updated Item';
-      historyQty = parseInt(quantity) || 0;
     } else {
+      // Master data only — quantity untouched.
       await conn.execute(
-        'INSERT INTO items (branch_id, barcode, name, quantity, priceUnit, trackStock, saleEffect) VALUES (?,?,?,?,?,?,?)',
-        [branchId, barcode.trim(), name.trim(), trackStock == 1 ? (parseInt(quantity) || 0) : 0, priceUnit, trackStock, saleEffect]
+        `UPDATE items SET name = ?, priceUnit = ?, trackStock = ?, saleEffect = ?, isDeleted = 0
+          WHERE branch_id = ? AND barcode = ?`,
+        [cleanName, priceUnit, trackStock, saleEffect, branchId, cleanBarcode]
       );
-      action = 'Added Item';
-      historyQty = parseInt(quantity) || 0;
     }
-    
-    await conn.execute(
-      'INSERT INTO item_history (branch_id, itemName, barcode, action, qty, createdAt) VALUES (?,?,?,?,?,?)',
-      [branchId, name.trim(), barcode.trim(), action, historyQty, now]
-    );
+
+    if (trackStock == 1 && addQty !== 0) {
+      await recordMovement(conn, {
+        branchId,
+        clientId,
+        barcode: cleanBarcode,
+        itemName: cleanName,
+        action: isNew ? 'Added Item' : 'Updated Item',
+        delta: addQty,
+      });
+    }
+
     await conn.commit();
-    
-    const [result] = await pool.execute(
-      'SELECT * FROM items WHERE branch_id = ? AND barcode = ?', 
-      [branchId, barcode.trim()]
+
+    const [result] = await conn.execute(
+      'SELECT * FROM items WHERE branch_id = ? AND barcode = ?',
+      [branchId, cleanBarcode]
     );
     res.json({ success: true, data: result[0] });
+
   } catch (e) {
     await conn.rollback();
     res.status(500).json({ success: false, error: e.message });
@@ -86,85 +150,229 @@ router.post('/', async (req, res) => {
   }
 });
 
-// PUT edit item only
+// ---------------------------------------------------------------------
+// PUT — edit item. `quantity` is the new TOTAL; converted to a delta so
+//       a concurrent sale on another device isn't erased.
+// ---------------------------------------------------------------------
 router.put('/:barcode', async (req, res) => {
   const { branchId } = req.params;
   const pool = getMainPool();
   const conn = await pool.getConnection();
+
   try {
-    const { barcode } = req.params;
-    const { name, quantity = 0, priceUnit = 0, trackStock = 1, saleEffect = 1 } = req.body;
-    if (!name?.trim()) return res.status(400).json({ success: false, error: 'Name is required.' });
-    
+    const barcode = req.params.barcode.trim();
+    const {
+      name, quantity = 0, priceUnit = 0,
+      trackStock = 1, saleEffect = 1, clientId = null,
+    } = req.body;
+
+    if (!name?.trim()) {
+      return res.status(400).json({ success: false, error: 'Name is required.' });
+    }
+
     await conn.beginTransaction();
-    const [result] = await conn.execute(
-      'UPDATE items SET name=?, quantity=?, priceUnit=?, trackStock=?, saleEffect=? WHERE branch_id=? AND barcode=?',
-      [name.trim(), trackStock == 1 ? parseInt(quantity) : 0, priceUnit, trackStock, trackStock == 1 ? 1 : saleEffect, branchId, barcode.trim()]
+
+    const [rows] = await conn.execute(
+      'SELECT quantity FROM items WHERE branch_id = ? AND barcode = ?',
+      [branchId, barcode]
     );
-    if (result.affectedRows === 0) throw new Error('Item not found. Update failed.');
-    
+    if (!rows.length) throw new Error('Item not found. Update failed.');
+
     await conn.execute(
-      'INSERT INTO item_history (branch_id, itemName, barcode, action, qty, createdAt) VALUES (?,?,?,?,?,?)',
-      [branchId, name.trim(), barcode.trim(), 'Edited Item', trackStock == 1 ? parseInt(quantity) : 0, new Date().toISOString()]
+      `UPDATE items SET name = ?, priceUnit = ?, trackStock = ?, saleEffect = ?
+        WHERE branch_id = ? AND barcode = ?`,
+      [
+        name.trim(), priceUnit, trackStock,
+        trackStock == 1 ? 1 : saleEffect,
+        branchId, barcode,
+      ]
     );
+
+    if (trackStock == 1) {
+      const delta = (parseInt(quantity) || 0) - (rows[0].quantity || 0);
+      if (delta !== 0) {
+        await recordMovement(conn, {
+          branchId, clientId, barcode,
+          itemName: name.trim(),
+          action: 'Edited Item',
+          delta,
+        });
+      }
+    }
+
     await conn.commit();
     res.json({ success: true, message: 'Item updated.' });
+
   } catch (e) {
     await conn.rollback();
-    res.status(e.message.includes('not found') ? 404 : 500).json({ success: false, error: e.message });
+    res.status(e.message.includes('not found') ? 404 : 500)
+       .json({ success: false, error: e.message });
   } finally {
     conn.release();
   }
 });
 
-// PATCH quantity only
+// ---------------------------------------------------------------------
+// PATCH quantity — DELTA ONLY.
+//   Body: { "delta": -2 }        e.g. two sold
+//   The old { "newQty": 8 } form is rejected: setting an absolute total
+//   is what destroyed the other device's sales in the first place.
+//   For a physical recount use POST /:barcode/stock-take.
+// ---------------------------------------------------------------------
 router.patch('/:barcode/quantity', async (req, res) => {
   const { branchId } = req.params;
+  const barcode = req.params.barcode.trim();
+  const pool = getMainPool();
+  const conn = await pool.getConnection();
+
   try {
-    const pool = getMainPool();
-    const [rows] = await pool.execute(
-      'SELECT * FROM items WHERE branch_id = ? AND barcode = ?', 
-      [branchId, req.params.barcode]
+    if (req.body.newQty !== undefined && req.body.delta === undefined) {
+      return res.status(400).json({
+        success: false,
+        error: 'newQty is no longer accepted. Send { "delta": -2 }, ' +
+               'or use POST /:barcode/stock-take for a physical recount.',
+      });
+    }
+
+    const delta = parseInt(req.body.delta);
+    if (Number.isNaN(delta)) {
+      return res.status(400).json({ success: false, error: 'delta is required.' });
+    }
+
+    await conn.beginTransaction();
+
+    const [rows] = await conn.execute(
+      'SELECT name, trackStock FROM items WHERE branch_id = ? AND barcode = ?',
+      [branchId, barcode]
     );
-    if (!rows.length) return res.status(404).json({ success: false, error: 'Item not found' });
-    if (rows[0].trackStock === 0) return res.json({ success: true, message: 'trackStock is off, skipped.' });
-    
-    await pool.execute(
-      'UPDATE items SET quantity=? WHERE branch_id=? AND barcode=?', 
-      [parseInt(req.body.newQty), branchId, req.params.barcode]
+    if (!rows.length) throw new Error('Item not found');
+
+    if (rows[0].trackStock === 0) {
+      await conn.rollback();
+      return res.json({ success: true, message: 'trackStock is off, skipped.' });
+    }
+
+    await recordMovement(conn, {
+      branchId,
+      clientId: req.body.clientId ?? null,
+      barcode,
+      itemName: rows[0].name,
+      action: req.body.action ?? (delta < 0 ? 'Sale' : 'Updated Item'),
+      delta,
+    });
+
+    await conn.commit();
+
+    const [after] = await conn.execute(
+      'SELECT quantity FROM items WHERE branch_id = ? AND barcode = ?',
+      [branchId, barcode]
     );
-    res.json({ success: true, message: 'Quantity updated.' });
+    res.json({ success: true, quantity: after[0]?.quantity ?? null });
+
   } catch (e) {
-    res.status(500).json({ success: false, error: e.message });
+    await conn.rollback();
+    res.status(e.message.includes('not found') ? 404 : 500)
+       .json({ success: false, error: e.message });
+  } finally {
+    conn.release();
   }
 });
 
-// DELETE item
-router.delete('/:barcode', async (req, res) => {
+// ---------------------------------------------------------------------
+// POST stock take — the one place an absolute number is legitimate.
+//   Body: { "countedQty": 40 }
+// ---------------------------------------------------------------------
+router.post('/:barcode/stock-take', async (req, res) => {
   const { branchId } = req.params;
+  const barcode = req.params.barcode.trim();
   const pool = getMainPool();
   const conn = await pool.getConnection();
+
   try {
-    const [rows] = await conn.execute(
-      'SELECT * FROM items WHERE branch_id = ? AND barcode = ?', 
-      [branchId, req.params.barcode]
-    );
-    if (!rows.length) return res.status(404).json({ success: false, error: 'Item not found' });
-    
+    const countedQty = parseInt(req.body.countedQty);
+    if (Number.isNaN(countedQty)) {
+      return res.status(400).json({ success: false, error: 'countedQty is required.' });
+    }
+
     await conn.beginTransaction();
-    await conn.execute(
-      'DELETE FROM items WHERE branch_id = ? AND barcode = ?', 
-      [branchId, req.params.barcode]
+
+    const [rows] = await conn.execute(
+      'SELECT name, quantity FROM items WHERE branch_id = ? AND barcode = ?',
+      [branchId, barcode]
     );
+    if (!rows.length) throw new Error('Item not found');
+
     await conn.execute(
-      'INSERT INTO item_history (branch_id, itemName, barcode, action, qty, createdAt) VALUES (?,?,?,?,?,?)',
-      [branchId, rows[0].name, req.params.barcode, 'Deleted Item', rows[0].quantity, new Date().toISOString()]
+      `INSERT IGNORE INTO item_history
+         (branch_id, deviceId, clientId, itemName, barcode, action, qty, delta, createdAt)
+       VALUES (?, 'server', ?, ?, ?, 'Stock Take', ?, ?, ?)`,
+      [
+        branchId,
+        req.body.clientId ?? `srv-stk-${randomUUID()}`,
+        rows[0].name,
+        barcode,
+        countedQty,
+        countedQty - (rows[0].quantity || 0),
+        new Date().toISOString(),
+      ]
     );
+
+    await conn.execute(
+      'UPDATE items SET quantity = ? WHERE branch_id = ? AND barcode = ? AND trackStock = 1',
+      [countedQty, branchId, barcode]
+    );
+
     await conn.commit();
-    res.json({ success: true, message: 'Item deleted.' });
+    res.json({ success: true, quantity: countedQty });
+
   } catch (e) {
     await conn.rollback();
-    res.status(500).json({ success: false, error: e.message });
+    res.status(e.message.includes('not found') ? 404 : 500)
+       .json({ success: false, error: e.message });
+  } finally {
+    conn.release();
+  }
+});
+
+// ---------------------------------------------------------------------
+// DELETE — soft delete, with the stock removal recorded
+// ---------------------------------------------------------------------
+router.delete('/:barcode', async (req, res) => {
+  const { branchId } = req.params;
+  const barcode = req.params.barcode.trim();
+  const pool = getMainPool();
+  const conn = await pool.getConnection();
+
+  try {
+    await conn.beginTransaction();
+
+    const [rows] = await conn.execute(
+      'SELECT name, quantity FROM items WHERE branch_id = ? AND barcode = ?',
+      [branchId, barcode]
+    );
+    if (!rows.length) throw new Error('Item not found');
+
+    if (rows[0].quantity) {
+      await recordMovement(conn, {
+        branchId, barcode,
+        itemName: rows[0].name,
+        action: 'Deleted Item',
+        delta: -rows[0].quantity,
+      });
+    }
+
+    await conn.execute(
+      'UPDATE items SET isDeleted = 1, quantity = 0 WHERE branch_id = ? AND barcode = ?',
+      [branchId, barcode]
+    );
+
+    await conn.commit();
+    res.json({ success: true, message: 'Item deleted.' });
+
+  } catch (e) {
+    await conn.rollback();
+    res.status(e.message.includes('not found') ? 404 : 500)
+       .json({ success: false, error: e.message });
   } finally {
     conn.release();
   }
